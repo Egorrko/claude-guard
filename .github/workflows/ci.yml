@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            if [ "$RUNNER_OS" = "macOS" ]; then brew install shellcheck
+            else sudo apt-get update && sudo apt-get install -y shellcheck
+            fi
+          fi
+          shellcheck -s sh install.sh bin/claude-guard bin/claude shell/claude-guard.sh tests/run.sh
+
+      - name: syntax check
+        run: |
+          for f in install.sh bin/claude-guard bin/claude shell/claude-guard.sh tests/run.sh; do
+            sh -n "$f"
+          done
+
+      - name: integration tests
+        run: sh tests/run.sh
+
+  fish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y fish
+      - name: fish syntax
+        run: fish --no-execute shell/claude-guard.fish

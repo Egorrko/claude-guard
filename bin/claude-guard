@@ -1,0 +1,276 @@
+#!/usr/bin/env sh
+#
+# claude-guard — refuse to launch `claude` from blocked countries.
+# POSIX sh. No dependencies beyond curl + awk.
+#
+set -u
+
+VERSION="1.0.0"
+
+GUARD_HOME="${CLAUDE_GUARD_HOME:-$HOME/.claude-guard}"
+GUARD_BIN="$GUARD_HOME/bin"
+CONF="$GUARD_HOME/config"
+REAL_FILE="$GUARD_HOME/real_path"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/claude-guard"
+
+# ---------------------------------------------------------------- defaults --
+BLOCK="RU"
+DELAY=1
+TIMEOUT=5
+FAILOPEN=0
+CACHE_TTL=0
+ENDPOINT="https://ifconfig.io/all"
+
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+
+# env always wins over the config file
+BLOCK="${CLAUDE_GUARD_BLOCK:-$BLOCK}"
+DELAY="${CLAUDE_GUARD_DELAY:-$DELAY}"
+TIMEOUT="${CLAUDE_GUARD_TIMEOUT:-$TIMEOUT}"
+FAILOPEN="${CLAUDE_GUARD_FAILOPEN:-$FAILOPEN}"
+CACHE_TTL="${CLAUDE_GUARD_CACHE_TTL:-$CACHE_TTL}"
+ENDPOINT="${CLAUDE_GUARD_ENDPOINT:-$ENDPOINT}"
+
+VIA_SHIM="${CLAUDE_GUARD_VIA_SHIM:-0}"
+unset CLAUDE_GUARD_VIA_SHIM
+
+# ------------------------------------------------------------- loop guard ---
+# Only trips if resolution is broken and the shim re-enters itself.
+DEPTH=$(( ${CLAUDE_GUARD_DEPTH:-0} + 1 ))
+if [ "$DEPTH" -gt 4 ]; then
+    echo "claude-guard: resolution loop detected — refusing to run" >&2
+    echo "claude-guard: check \`claude-guard doctor\`" >&2
+    exit 70
+fi
+export CLAUDE_GUARD_DEPTH="$DEPTH"
+
+# ------------------------------------------------------------------ utils ---
+canonical() {
+    _p="$1"
+    if command -v realpath >/dev/null 2>&1; then
+        realpath "$_p" 2>/dev/null && return 0
+    fi
+    if readlink -f / >/dev/null 2>&1; then
+        readlink -f "$_p" 2>/dev/null && return 0
+    fi
+    # portable fallback (macOS without coreutils)
+    _d=$(dirname "$_p")
+    _b=$(basename "$_p")
+    ( cd "$_d" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$_b" )
+}
+
+# Locate the real claude, never returning ourselves.
+resolve_real() {
+    if [ -n "${CLAUDE_GUARD_REAL:-}" ] && [ -x "${CLAUDE_GUARD_REAL}" ]; then
+        printf '%s\n' "$CLAUDE_GUARD_REAL"
+        return 0
+    fi
+
+    if [ -f "$REAL_FILE" ]; then
+        _r=$(cat "$REAL_FILE" 2>/dev/null)
+        if [ -n "$_r" ] && [ -x "$_r" ]; then
+            printf '%s\n' "$_r"
+            return 0
+        fi
+    fi
+
+    _guard_dir=$(canonical "$GUARD_BIN")
+    _self=$(canonical "$0")
+
+    _old_ifs="$IFS"
+    IFS=:
+    for _dir in $PATH; do
+        [ -n "$_dir" ] || _dir="."
+        _cand="$_dir/claude"
+        if [ ! -f "$_cand" ] || [ ! -x "$_cand" ]; then continue; fi
+
+        _dcanon=$(canonical "$_dir")
+        [ "$_dcanon" = "$_guard_dir" ] && continue
+
+        _ccanon=$(canonical "$_cand")
+        [ "$_ccanon" = "$_self" ] && continue
+
+        IFS="$_old_ifs"
+        printf '%s\n' "$_cand"
+        return 0
+    done
+    IFS="$_old_ifs"
+    return 1
+}
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+file_age() {
+    _f="$1"
+    _m=$(stat -c %Y "$_f" 2>/dev/null || stat -f %m "$_f" 2>/dev/null || echo 0)
+    echo $(( $(date +%s) - _m ))
+}
+
+# Prints "CC IP" or nothing. Honours the cache TTL.
+lookup_country() {
+    _cache="$CACHE_DIR/last"
+    if [ "$CACHE_TTL" -gt 0 ] && [ -f "$_cache" ]; then
+        if [ "$(file_age "$_cache")" -lt "$CACHE_TTL" ]; then
+            cat "$_cache"
+            return 0
+        fi
+    fi
+
+    _raw=$(curl -fsS --max-time "$TIMEOUT" "$ENDPOINT" 2>/dev/null) || return 1
+    _cc=$(printf '%s\n' "$_raw" | awk -F': ' '/^country_code:/ {print $2}' | tr -d ' \t\r\n')
+    _ip=$(printf '%s\n' "$_raw" | awk -F': ' '/^ip:/          {print $2}' | tr -d ' \t\r\n')
+    [ -n "$_cc" ] || return 1
+
+    if [ "$CACHE_TTL" -gt 0 ]; then
+        mkdir -p "$CACHE_DIR" 2>/dev/null && printf '%s %s\n' "$_cc" "$_ip" > "$_cache"
+    fi
+    printf '%s %s\n' "$_cc" "$_ip"
+}
+
+is_blocked() {
+    for _c in $BLOCK; do
+        [ "$1" = "$_c" ] && return 0
+    done
+    return 1
+}
+
+# --------------------------------------------------------------- subcmds ----
+# Only when invoked directly as `claude-guard`, never through the shim —
+# otherwise we would swallow real commands like `claude doctor`.
+if [ "$VIA_SHIM" != "1" ]; then
+    case "${1:-}" in
+    version|--version|-V)
+        echo "claude-guard $VERSION"
+        exit 0
+        ;;
+    help|--help|-h)
+        cat <<HELP
+claude-guard $VERSION — country check before launching claude
+
+  claude-guard doctor    diagnose interception and configuration
+  claude-guard check     run the country check only
+  claude-guard version   print version
+
+Config file: $CONF
+Env overrides: CLAUDE_GUARD_BLOCK, _DELAY, _TIMEOUT, _FAILOPEN,
+               _CACHE_TTL, _ENDPOINT, _REAL, _HOME
+HELP
+        exit 0
+        ;;
+    check)
+        if _r=$(lookup_country); then
+            # shellcheck disable=SC2086  # intentional split
+            set -- $_r
+            printf '%s (%s)\n' "$1" "${2:-?}"
+            is_blocked "$1" && exit 1
+            exit 0
+        fi
+        echo "UNKNOWN"
+        exit 2
+        ;;
+    doctor)
+        echo "claude-guard $VERSION"
+        echo "  home        : $GUARD_HOME"
+        echo "  config      : $CONF $([ -f "$CONF" ] || echo '(missing)')"
+        echo "  blocked     : $BLOCK"
+        echo "  fail-open   : $FAILOPEN"
+        echo "  cache ttl   : ${CACHE_TTL}s"
+        echo
+
+        if _real=$(resolve_real); then
+            echo "  real claude : $_real"
+        else
+            echo "  real claude : NOT FOUND"
+        fi
+
+        _first=$(printf '%s' "$PATH" | cut -d: -f1)
+        if [ "$(canonical "$_first" 2>/dev/null)" = "$(canonical "$GUARD_BIN" 2>/dev/null)" ]; then
+            echo "  PATH order  : OK — shim dir is first"
+        else
+            case ":$PATH:" in
+                *":$GUARD_BIN:"*)
+                    echo "  PATH order  : WARN — shim dir is in PATH but not first"
+                    echo "                first entry is $_first" ;;
+                *)
+                    echo "  PATH order  : FAIL — shim dir not in PATH at all" ;;
+            esac
+        fi
+
+        _resolved=$(command -v claude 2>/dev/null || echo "none")
+        echo "  \`claude\` -> : $_resolved"
+        if [ "$(canonical "$_resolved" 2>/dev/null)" = "$(canonical "$GUARD_BIN/claude" 2>/dev/null)" ]; then
+            echo "                intercepted"
+        else
+            echo "                NOT intercepted"
+        fi
+        echo
+
+        echo "  shell hooks :"
+        for _f in "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile" \
+                  "$HOME/.zshrc" "$HOME/.zshenv" \
+                  "$HOME/.config/fish/conf.d/claude-guard.fish"; do
+            if [ -f "$_f" ] && grep -q "claude-guard" "$_f" 2>/dev/null; then
+                echo "                hooked   $_f"
+            elif [ -f "$_f" ]; then
+                echo "                -        $_f"
+            fi
+        done
+        echo
+
+        if _r=$(lookup_country); then
+            # shellcheck disable=SC2086  # intentional split
+            set -- $_r
+            printf '  country     : %s (%s)%s\n' "$1" "${2:-?}" \
+                "$(is_blocked "$1" && echo '  <-- BLOCKED')"
+        else
+            echo "  country     : lookup failed"
+        fi
+        exit 0
+        ;;
+    esac
+fi
+
+# ------------------------------------------------------------------ main ----
+real=$(resolve_real) || {
+    echo "claude-guard: no real \`claude\` executable found in PATH" >&2
+    echo "claude-guard: set CLAUDE_GUARD_REAL=/path/to/claude or re-run install.sh" >&2
+    exit 127
+}
+
+# no artificial pause when output is piped or redirected
+[ -t 1 ] || DELAY=0
+
+printf 'detect country...\n'
+
+if info=$(lookup_country); then
+    # NB: never use `set --` here, it would clobber the args meant for claude
+    cc="${info%% *}"
+    ip="${info#* }"
+    [ "$ip" = "$info" ] && ip=""
+    if [ -n "$ip" ]; then
+        printf '%s (%s)\n' "$cc" "$ip"
+    else
+        printf '%s\n' "$cc"
+    fi
+else
+    printf 'UNKNOWN\n'
+    [ "$DELAY" = "0" ] || sleep "$DELAY"
+    if [ "$FAILOPEN" = "1" ]; then
+        unset CLAUDE_GUARD_DEPTH
+        exec "$real" "$@"
+    fi
+    echo "claude-guard: country lookup failed — launch cancelled" >&2
+    echo "claude-guard: set CLAUDE_GUARD_FAILOPEN=1 to allow this" >&2
+    exit 1
+fi
+
+[ "$DELAY" = "0" ] || sleep "$DELAY"
+
+if is_blocked "$cc"; then
+    printf '%s detected\n' "$(lower "$cc")"
+    exit 1
+fi
+
+unset CLAUDE_GUARD_DEPTH
+exec "$real" "$@"

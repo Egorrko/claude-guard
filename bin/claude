@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# PATH shim. Anything that resolves `claude` through PATH lands here first.
+CLAUDE_GUARD_VIA_SHIM=1
+export CLAUDE_GUARD_VIA_SHIM
+exec "${CLAUDE_GUARD_HOME:-$HOME/.claude-guard}/libexec/claude-guard" "$@"
