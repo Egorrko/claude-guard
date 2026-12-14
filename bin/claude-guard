@@ -5,7 +5,7 @@
 #
 set -u
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 GUARD_HOME="${CLAUDE_GUARD_HOME:-$HOME/.claude-guard}"
 GUARD_BIN="$GUARD_HOME/bin"
@@ -15,22 +15,22 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/claude-guard"
 
 # ---------------------------------------------------------------- defaults --
 BLOCK="RU"
-DELAY=1
-TIMEOUT=5
+TIMEOUT=3
 FAILOPEN=0
 CACHE_TTL=0
-ENDPOINT="https://ifconfig.io/all"
+# Queried in parallel, the first valid answer wins: one slow or dead
+# service no longer stalls the launch.
+ENDPOINTS="https://www.cloudflare.com/cdn-cgi/trace https://api.country.is/ https://ifconfig.io/all"
 
 # shellcheck source=/dev/null
 [ -f "$CONF" ] && . "$CONF"
 
 # env always wins over the config file
 BLOCK="${CLAUDE_GUARD_BLOCK:-$BLOCK}"
-DELAY="${CLAUDE_GUARD_DELAY:-$DELAY}"
 TIMEOUT="${CLAUDE_GUARD_TIMEOUT:-$TIMEOUT}"
 FAILOPEN="${CLAUDE_GUARD_FAILOPEN:-$FAILOPEN}"
 CACHE_TTL="${CLAUDE_GUARD_CACHE_TTL:-$CACHE_TTL}"
-ENDPOINT="${CLAUDE_GUARD_ENDPOINT:-$ENDPOINT}"
+ENDPOINTS="${CLAUDE_GUARD_ENDPOINTS:-$ENDPOINTS}"
 
 VIA_SHIM="${CLAUDE_GUARD_VIA_SHIM:-0}"
 unset CLAUDE_GUARD_VIA_SHIM
@@ -117,15 +117,75 @@ lookup_country() {
         fi
     fi
 
-    _raw=$(curl -fsS --max-time "$TIMEOUT" "$ENDPOINT" 2>/dev/null) || return 1
-    _cc=$(printf '%s\n' "$_raw" | awk -F': ' '/^country_code:/ {print $2}' | tr -d ' \t\r\n')
-    _ip=$(printf '%s\n' "$_raw" | awk -F': ' '/^ip:/          {print $2}' | tr -d ' \t\r\n')
-    [ -n "$_cc" ] || return 1
+    _res=$(lookup_race) || return 1
 
-    if [ "$CACHE_TTL" -gt 0 ]; then
-        mkdir -p "$CACHE_DIR" 2>/dev/null && printf '%s %s\n' "$_cc" "$_ip" > "$_cache"
+    # only an allowed country is cached: after turning the VPN on,
+    # the next launch must re-check instead of replaying a block
+    if [ "$CACHE_TTL" -gt 0 ] && ! is_blocked "${_res%% *}"; then
+        mkdir -p "$CACHE_DIR" 2>/dev/null && printf '%s\n' "$_res" > "$_cache"
     fi
-    printf '%s %s\n' "$_cc" "$_ip"
+    printf '%s\n' "$_res"
+}
+
+# stdin: response of any supported endpoint -> "CC IP", exit 1 if no country.
+#   cloudflare trace:  loc=NL / ip=1.2.3.4
+#   ifconfig.io/all:   country_code: NL / ip: 1.2.3.4
+#   JSON (country.is, ipinfo.io): "country":"NL", "ip":"1.2.3.4"
+parse_geo() {
+    awk '
+        { gsub(/\r/, "") }
+        /^loc=/           { cc = substr($0, 5) }
+        /^ip=/            { ip = substr($0, 4) }
+        /^country_code: / { cc = substr($0, 15) }
+        /^ip: /           { ip = substr($0, 5) }
+        /"country" *: *"/ { s = $0; sub(/.*"country" *: *"/, "", s); sub(/".*/, "", s); cc = s }
+        /"ip" *: *"/      { s = $0; sub(/.*"ip" *: *"/, "", s); sub(/".*/, "", s); ip = s }
+        END { if (cc ~ /^[A-Z][A-Z]$/) print cc, ip; else exit 1 }
+    '
+}
+
+# Fire every endpoint at once, return the first parsable answer.
+# Gives up when all requests have finished (or hit TIMEOUT) without one.
+lookup_race() {
+    _tmp=$(mktemp -d 2>/dev/null || mktemp -d -t claude-guard) || return 1
+    _jobs=""
+    _i=0
+    for _ep in $ENDPOINTS; do
+        _i=$((_i + 1))
+        {
+            curl -fsS --connect-timeout "$TIMEOUT" --max-time "$TIMEOUT" "$_ep" > "$_tmp/$_i"
+            : > "$_tmp/$_i.done"
+        } >/dev/null 2>&1 &
+        _jobs="$_jobs $!:$_i"
+    done
+
+    _res=""
+    while :; do
+        _pending=0
+        for _j in $_jobs; do
+            _n="${_j#*:}"
+            if [ ! -f "$_tmp/$_n.done" ]; then
+                _pending=1
+                continue
+            fi
+            _res=$(parse_geo < "$_tmp/$_n") && break
+            _res=""
+        done
+        [ -n "$_res" ] && break
+        [ "$_pending" = 1 ] || break
+        sleep 0.02 2>/dev/null || sleep 1
+    done
+
+    # stop the losers, they must not outlive us
+    for _j in $_jobs; do
+        _pid="${_j%%:*}"
+        pkill -P "$_pid" 2>/dev/null
+        kill "$_pid" 2>/dev/null
+    done
+    rm -rf "$_tmp"
+
+    [ -n "$_res" ] || return 1
+    printf '%s\n' "$_res"
 }
 
 is_blocked() {
@@ -153,8 +213,8 @@ claude-guard $VERSION — country check before launching claude
   claude-guard version   print version
 
 Config file: $CONF
-Env overrides: CLAUDE_GUARD_BLOCK, _DELAY, _TIMEOUT, _FAILOPEN,
-               _CACHE_TTL, _ENDPOINT, _REAL, _HOME
+Env overrides: CLAUDE_GUARD_BLOCK, _TIMEOUT, _FAILOPEN,
+               _CACHE_TTL, _ENDPOINTS, _REAL, _HOME
 HELP
         exit 0
         ;;
@@ -238,9 +298,6 @@ real=$(resolve_real) || {
     exit 127
 }
 
-# no artificial pause when output is piped or redirected
-[ -t 1 ] || DELAY=0
-
 printf 'detect country...\n'
 
 if info=$(lookup_country); then
@@ -255,7 +312,6 @@ if info=$(lookup_country); then
     fi
 else
     printf 'UNKNOWN\n'
-    [ "$DELAY" = "0" ] || sleep "$DELAY"
     if [ "$FAILOPEN" = "1" ]; then
         unset CLAUDE_GUARD_DEPTH
         exec "$real" "$@"
@@ -264,8 +320,6 @@ else
     echo "claude-guard: set CLAUDE_GUARD_FAILOPEN=1 to allow this" >&2
     exit 1
 fi
-
-[ "$DELAY" = "0" ] || sleep "$DELAY"
 
 if is_blocked "$cc"; then
     printf '%s detected\n' "$(lower "$cc")"

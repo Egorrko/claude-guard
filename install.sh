@@ -139,15 +139,20 @@ if [ ! -f "$CONF" ]; then
 # Every value can be overridden by the matching CLAUDE_GUARD_* env var.
 
 BLOCK="$BLOCK"        # space separated ISO country codes
-DELAY=1               # pause after printing the country, seconds
-TIMEOUT=5             # curl timeout, seconds
+TIMEOUT=3             # per-request timeout, seconds (endpoints race in parallel)
 FAILOPEN=0            # 1 = launch anyway when lookup fails
 CACHE_TTL=0           # seconds to reuse a previous lookup, 0 = always check
-ENDPOINT="https://ifconfig.io/all"
+# ENDPOINTS="https://www.cloudflare.com/cdn-cgi/trace https://api.country.is/ https://ifconfig.io/all"
 CONF_EOF
     say "wrote     $CONF"
 else
-    say "kept      $CONF (already exists)"
+    # migrate 1.0 configs: drop the launch pause and the single endpoint,
+    # lower the old default timeout
+    _tmp="$CONF.cgtmp.$$"
+    sed -e '/^DELAY=/d' -e '/^ENDPOINT=/d' \
+        -e 's/^TIMEOUT=5 .*$/TIMEOUT=3             # per-request timeout, seconds (endpoints race in parallel)/' \
+        "$CONF" > "$_tmp" && mv "$_tmp" "$CONF"
+    say "kept      $CONF (already exists, migrated)"
 fi
 
 printf '%s\n' "$REAL" > "$REAL_FILE"
